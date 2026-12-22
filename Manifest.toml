@@ -1,8 +1,8 @@
 # This file is machine-generated - editing it directly is not advised
 
-julia_version = "1.12.4"
+julia_version = "1.12.6"
 manifest_format = "2.0"
-project_hash = "187e6c134c41fc8457167d47df36d597ac2377d5"
+project_hash = "f8d6d19413b72f62dfc99ea33eca6875e7dc3282"
 
 [[deps.ASL_jll]]
 deps = ["Artifacts", "JLLWrappers", "Libdl"]
@@ -285,7 +285,7 @@ version = "1.11.0"
 deps = ["Ipopt", "JuMP", "LinearAlgebra", "PrecompileTools", "Printf"]
 path = "."
 uuid = "87e9c2e1-4f79-4ee4-a49c-2d34f9b9f5d8"
-version = "0.1.0"
+version = "0.1.8"
 
 [[deps.Random]]
 deps = ["SHA"]

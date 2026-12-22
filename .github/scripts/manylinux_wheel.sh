@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build and test the Linux wheel inside a quay.io/pypa/manylinux_2_28_<arch>
+# Build and test the Linux wheel and the C and C++ bindings inside a quay.io/pypa/manylinux_2_28_<arch>
 # container (AlmaLinux 8, glibc 2.28), so the wheel runs on glibc 2.28+:
 # RHEL/Rocky 8 and later (most HPC clusters), Ubuntu 20.04+, Debian 11+.
 #   docker run --rm -v "$PWD:/io" -w /io quay.io/pypa/manylinux_2_28_x86_64 \
@@ -18,6 +18,9 @@ curl -fsSL "https://julialang-s3.julialang.org/bin/linux/$julia_arch/${julia_ver
     tar -xz -C /opt
 export PATH="/opt/julia-$julia_version/bin:$PATH"
 python=/opt/python/cp311-cp311/bin/python
+# The image ships cmake, which the C and C++ test needs; fail before the build
+# if it does not.
+cmake --version
 
 julia --startup-file=no --project=. -e 'using Pkg; Pkg.instantiate()'
 julia --startup-file=no --project=build build/build_library.jl
@@ -27,3 +30,6 @@ julia --startup-file=no --project=build build/build_library.jl
 cd /tmp
 "$python" /io/bindings/python/tests/test_qules.py
 "$python" /io/bindings/python/tests/test_stress.py
+
+cd /io
+bash .github/scripts/c_cpp_test.sh "$python" bindings/python/dist/pyqules-*.whl

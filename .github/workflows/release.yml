@@ -1,25 +1,24 @@
-name: MATLAB packages
+name: Release
 
-# One platform-independent QULES.mltbx plus one native bundle archive per
-# platform. qules.load downloads the archive for its platform on first use.
+# Two platform-independent packages, QULES.mltbx (MATLAB) and qules-cpp.zip (C
+# and C++, with CMake), plus one native bundle archive per platform. Both
+# packages download the archive for their platform on first use.
 #   bundles: per platform, repackage the pyqules native bundle as a zip,
 #            generate the MATLAB thunk (Linux, macOS) and test the loader.
+#            Linux ARM has no MATLAB, so it only gets the zip.
 #   toolbox: assemble and package QULES.mltbx, install it and test it.
+#   cpp-package: write qules-cpp.zip with the archives' SHA-256.
+#   cpp-test: per platform, build and run a consumer of qules-cpp.zip.
 #   release: on a version tag such as 0.1.7 (no "v", which the Julia package's
 #            tags use; File Exchange reads the tag as the version), publish
-#            the toolbox and the archives.
+#            the packages and the archives.
 on:
   workflow_dispatch:
   push:
-    branches: [multiplatform]
-    tags: ["[0-9]+.[0-9]+.[0-9]+"]   # path filters are not evaluated for tags
-    paths:
-      - .github/workflows/matlab-probe.yml
-      - .github/scripts/matlab_*
-      - bindings/matlab/**
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
 
 env:
-  QULES_RELEASE: "0.1.7"
+  QULES_RELEASE: "0.1.8"
 
 jobs:
   bundles:
@@ -30,10 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-x86_64, os: ubuntu-24.04 }
-          - { platform: macos-arm64, os: macos-15 }
-          - { platform: macos-x86_64, os: macos-15-intel }
-          - { platform: windows-x86_64, os: windows-2022 }
+          - { platform: linux-x86_64, os: ubuntu-24.04, matlab: true }
+          - { platform: linux-aarch64, os: ubuntu-24.04-arm, matlab: false }
+          - { platform: macos-arm64, os: macos-15, matlab: true }
+          - { platform: macos-x86_64, os: macos-15-intel, matlab: true }
+          - { platform: windows-x86_64, os: windows-2022, matlab: true }
     defaults:
       run:
         shell: bash
@@ -83,6 +83,8 @@ jobs:
                   (bundle / link).symlink_to(target)
           print(f"{archive}: {archive.stat().st_size / 2**20:.0f} MB")
           PY
+          # Without MATLAB, the archive is all there is to make.
+          [[ "${{ matrix.matlab }}" == true ]] || exit 0
           toolbox="$runner_temp/toolbox"
           mkdir -p "$toolbox"
           cp -R bindings/matlab/+qules "$toolbox/"
@@ -92,20 +94,22 @@ jobs:
           echo "QULES_TOOLBOX=$toolbox" >> "$GITHUB_ENV"
 
       - uses: matlab-actions/setup-matlab@v2
+        if: matrix.matlab
         with:
           release: R2025a
 
       - name: Generate the MATLAB prototype and thunk
-        if: runner.os != 'Windows'
+        if: matrix.matlab && runner.os != 'Windows'
         uses: matlab-actions/run-command@v2
         with:
           command: addpath('.github/scripts'); matlab_package_prototype(getenv('QULES_STAGED_BUNDLE'), fullfile(pwd, 'dist', 'parts'));
 
       - name: Add the thunk to the test toolbox
-        if: runner.os != 'Windows'
+        if: matrix.matlab && runner.os != 'Windows'
         run: cp dist/parts/* "$QULES_TOOLBOX/+qules/private/"
 
       - name: Test the loader with the bundle archive
+        if: matrix.matlab
         uses: matlab-actions/run-command@v2
         with:
           command: >-
@@ -120,35 +124,41 @@ jobs:
       # fresh MATLAB process (run-command provides the license) that leaves a
       # live Session behind and must exit with status 0.
       - name: Exit cleanly (session 1 of 5)
+        if: matrix.matlab
         uses: matlab-actions/run-command@v2
         with:
           command: addpath('.github/scripts'); matlab_exit_session();
       - name: Exit cleanly (session 2 of 5)
+        if: matrix.matlab
         uses: matlab-actions/run-command@v2
         with:
           command: addpath('.github/scripts'); matlab_exit_session();
       - name: Exit cleanly (session 3 of 5)
+        if: matrix.matlab
         uses: matlab-actions/run-command@v2
         with:
           command: addpath('.github/scripts'); matlab_exit_session();
       - name: Exit cleanly (session 4 of 5)
+        if: matrix.matlab
         uses: matlab-actions/run-command@v2
         with:
           command: addpath('.github/scripts'); matlab_exit_session();
       - name: Exit cleanly (session 5 of 5)
+        if: matrix.matlab
         uses: matlab-actions/run-command@v2
         with:
           command: addpath('.github/scripts'); matlab_exit_session();
 
       - uses: actions/upload-artifact@v4
         with:
-          name: qules-matlab-${{ matrix.platform }}
+          # The toolbox job collects qules-matlab-*: MATLAB platforms only.
+          name: ${{ matrix.matlab && 'qules-matlab' || 'qules-bundle' }}-${{ matrix.platform }}
           path: dist
           compression-level: 0
           if-no-files-found: error
 
       - name: Crash dumps
-        if: always()
+        if: always() && matrix.matlab
         run: |
           for f in "$HOME"/matlab_crash_dump.*; do
             [ -e "$f" ] || continue
@@ -211,8 +221,74 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  cpp-package:
+    needs: bundles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qules-matlab-*
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: qules-bundle-linux-aarch64
+          path: dist
+
+      - name: Write the C/C++ package
+        run: |
+          python3 .github/scripts/cpp_write_package.py "$QULES_RELEASE" \
+            dist/qules-cpp.zip dist/qules-bundle-*.zip
+          unzip -p dist/qules-cpp.zip qules_bundles.cmake
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qules-cpp
+          path: dist/qules-cpp.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  cpp-test:
+    name: C/C++ ${{ matrix.platform }}
+    needs: [bundles, cpp-package]
+    runs-on: ${{ matrix.os }}
+    # The C and C++ stress tests run side by side and take about half an hour
+    # on a laptop.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+          - { platform: linux-aarch64, os: ubuntu-24.04-arm }
+          - { platform: macos-arm64, os: macos-15 }
+          - { platform: macos-x86_64, os: macos-15-intel }
+          - { platform: windows-x86_64, os: windows-2022 }
+    steps:
+      - uses: actions/checkout@v4
+
+      # qules-matlab-<platform>, or qules-bundle-<platform> without MATLAB.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qules-*-${{ matrix.platform }}
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: qules-cpp
+          path: dist
+
+      - name: Build and run a consumer of qules-cpp.zip
+        shell: bash
+        run: bash .github/scripts/cpp_release_test.sh ${{ matrix.platform }} dist
+
   release:
-    needs: toolbox
+    needs: [toolbox, cpp-test]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
@@ -221,6 +297,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: qules-matlab-release
+      - uses: actions/download-artifact@v4
+        with:
+          name: qules-bundle-linux-aarch64
+      - uses: actions/download-artifact@v4
+        with:
+          name: qules-cpp
       # Draft first: File Exchange picks up a release as soon as it is
       # published, so every file must be attached before that.
       - name: Publish the release
@@ -228,10 +310,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          # qules.install_bundle downloads from the tag named by QULES_RELEASE.
+          # qules.install_bundle and qules-cpp.zip download from the tag named by
+          # QULES_RELEASE.
           [[ "$TAG" == "$QULES_RELEASE" ]] || { echo "tag $TAG != QULES_RELEASE $QULES_RELEASE"; exit 1; }
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "QULES for MATLAB $TAG" \
-            --notes "Install QULES.mltbx on any platform. The first call to qules.load() downloads the native library for that platform from this release." \
-            QULES.mltbx qules-bundle-*.zip
+            --title "QULES $TAG" \
+            --notes "MATLAB: install QULES.mltbx on any platform; the first call to qules.load() downloads the native library for that platform from this release.
+          C and C++: use qules-cpp.zip with CMake FetchContent (see the README); the first configure downloads the native library from this release.
+          Python: pip install pyqules." \
+            QULES.mltbx qules-cpp.zip qules-bundle-*.zip
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

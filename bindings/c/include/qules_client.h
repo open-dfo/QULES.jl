@@ -1,8 +1,9 @@
 /*
  * QULES C client library.
  *
- * Loads the QULES bundle (qules.dll and its embedded Julia runtime) at run
- * time; no import library is needed. Windows only. See README.md for usage.
+ * Loads the QULES bundle (the QULES library and its embedded Julia runtime) at
+ * run time; no import library is needed. Windows, Linux and macOS. See
+ * README.md for usage.
  *
  * Not thread-safe: call every function from the thread that called
  * qules_client_init, and run one optimization at a time.
@@ -27,10 +28,10 @@ enum {
     QULES_CLIENT_EOPTIMIZER  = -2, /* error raised inside the optimizer       */
     QULES_CLIENT_ENOTINIT    = -3, /* qules_client_init has not succeeded yet */
     QULES_CLIENT_ESHUTDOWN   = -4, /* qules_client_shutdown was already called*/
-    QULES_CLIENT_EPATH       = -5, /* bundle path is not valid UTF-8          */
-    QULES_CLIENT_EDLLDIR     = -6, /* SetDllDirectoryW(<bundle>\bin) failed   */
-    QULES_CLIENT_ELOAD       = -7, /* LoadLibraryW(qules.dll) failed          */
-    QULES_CLIENT_ESYMBOL     = -8, /* qules.dll lacks a required export       */
+    QULES_CLIENT_EPATH       = -5, /* bundle path is not valid UTF-8 (Windows)*/
+    QULES_CLIENT_EDLLDIR     = -6, /* SetDllDirectoryW failed (Windows)       */
+    QULES_CLIENT_ELOAD       = -7, /* the QULES library could not be loaded   */
+    QULES_CLIENT_ESYMBOL     = -8, /* the library lacks a required export     */
     QULES_CLIENT_ENOMEM      = -9, /* allocation failed                       */
     QULES_CLIENT_ESTATE      = -10 /* session not in the required state       */
 };
@@ -38,27 +39,34 @@ enum {
 /* Short, static, English description of a status code. Never NULL. */
 const char *qules_client_strerror(int code);
 
-/* Win32 error code (GetLastError) recorded by the most recent failing call to
- * qules_client_init, or 0. Meaningful after QULES_CLIENT_EPATH,
- * QULES_CLIENT_EDLLDIR and QULES_CLIENT_ELOAD. */
+/* System error code recorded by the most recent failing call to
+ * qules_client_init, or 0: GetLastError on Windows (after QULES_CLIENT_EPATH,
+ * QULES_CLIENT_EDLLDIR and QULES_CLIENT_ELOAD), errno elsewhere (when a
+ * library symlink could not be created). */
 unsigned long qules_client_system_error(void);
 
 /* ---- Lifetime ------------------------------------------------------------- */
 
-/* Loads <bundle_dir>\bin\qules.dll and starts the embedded Julia runtime.
+/* Loads the bundle's library (bin\qules.dll on Windows, lib/libqules.so on
+ * Linux, lib/libqules.dylib on macOS) and starts the embedded Julia runtime.
  *
  * bundle_dir_utf8 is the UTF-8 path of the unpacked bundle (the directory that
- * contains bin\, include\ and share\). Forward or backward slashes and a
- * trailing separator are accepted.
+ * contains bin\ or lib/, and share/). A trailing separator is accepted, and on
+ * Windows forward or backward slashes.
  *
  * Returns 0 on success. The call is idempotent: once it has succeeded, further
  * calls return 0 immediately and ignore their argument (the Julia runtime can
  * be started only once per process). A failed call leaves the library
  * uninitialised and may be retried, e.g. with a different path.
  *
- * Side effect: the process's DLL search path is extended with <bundle>\bin via
- * SetDllDirectoryW and stays that way, because Julia loads further libraries
- * from that directory by name while the program runs. */
+ * Side effects: on Windows the process's DLL search path is extended with
+ * <bundle>\bin via SetDllDirectoryW and stays that way, because Julia loads
+ * further libraries from that directory by name while the program runs. On
+ * Linux and macOS the library symlinks listed in <bundle>/symlinks.txt are
+ * created if missing, so the bundle directory must be writable on first use.
+ *
+ * OpenBLAS is started with one thread unless OPENBLAS_NUM_THREADS,
+ * GOTO_NUM_THREADS or OMP_NUM_THREADS is set when this function is called. */
 int qules_client_init(const char *bundle_dir_utf8);
 
 /* Stops the embedded Julia runtime. OPTIONAL and only for the very end of the
@@ -68,15 +76,16 @@ int qules_client_init(const char *bundle_dir_utf8);
  * once, or before qules_client_init, is a harmless no-op. */
 void qules_client_shutdown(void);
 
-/* Version of the loaded qules.dll. Output pointers may be NULL.
+/* Version of the loaded QULES library. Output pointers may be NULL.
  * Returns 0, or QULES_CLIENT_ENOTINIT / QULES_CLIENT_ESHUTDOWN. */
 int qules_client_version(int *major, int *minor, int *patch);
 
 /* ---- Options and results -------------------------------------------------- */
 
-/* Receives one completed line of the verbose iteration table, without a
- * trailing newline. user_data is passed through unchanged. */
-typedef void (*qules_client_log_fn)(const char *line, void *user_data);
+/* Receives the verbose iteration table as it is produced. text keeps its
+ * newlines and may hold several lines (write it with fputs, not puts). It is
+ * valid only during the call. user_data is passed through unchanged. */
+typedef void (*qules_client_log_fn)(const char *text, void *user_data);
 
 typedef struct {
     size_t max_evals;   /* evaluation budget (default 300)                   */
@@ -87,9 +96,9 @@ typedef struct {
     int    rotation;    /* nonzero: learn the envelope orientation (default 1)*/
 
     /* Where verbose output goes. NULL (default): the process's standard
-     * output. Otherwise every line is delivered to `log(line, log_user_data)`
-     * instead. Ignored when verbose == 0. The callback must not call back
-     * into this library. */
+     * output. Otherwise it is delivered to `log(text, log_user_data)` instead
+     * (see qules_client_log_fn). Ignored when verbose == 0. The callback must
+     * not call back into this library. */
     qules_client_log_fn log;
     void              *log_user_data;
 } qules_client_options;

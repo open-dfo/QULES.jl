@@ -1,19 +1,20 @@
 /*
  * QULES C client library: self-test.
  *
- * Build (from bindings/c):
- *   gcc -std=c11 -Wall -Wextra -O2 -Iinclude src/qules_client.c tests/test_qules_client.c -o test_qules_client.exe
+ * Built by the CMake project in bindings/tests (see ../README.md).
  * Run:
- *   test_qules_client.exe <bundle_dir>
+ *   test_qules_client <bundle_dir>
  *
- * The bundle directory is taken from the Unicode command line and converted
- * to UTF-8, so non-ASCII paths work with any console code page.
+ * On Windows the bundle directory is taken from the Unicode command line and
+ * converted to UTF-8, so non-ASCII paths work with any console code page.
  *
  * Exit code: number of failed checks (0 = all passed, 2 = usage error).
  */
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#endif
 
 #include <math.h>
 #include <stdarg.h>
@@ -151,7 +152,11 @@ static void test_before_init(void)
     check(qules_client_version(NULL, NULL, NULL) == QULES_CLIENT_ENOTINIT,
           "before init: version -> ENOTINIT");
     check(qules_client_init("") == QULES_CLIENT_EINVAL, "before init: empty path -> EINVAL");
+#ifdef _WIN32
     check(qules_client_init("\xff") == QULES_CLIENT_EPATH, "before init: bad UTF-8 -> EPATH");
+#endif
+    check(qules_client_init("no-such-qules-bundle") == QULES_CLIENT_ELOAD,
+          "before init: missing bundle -> ELOAD");
 }
 
 static void test_init(const char *bundle_dir)
@@ -371,10 +376,13 @@ static void test_shutdown(void)
 
 /* ---- Setup -------------------------------------------------------------- */
 
-/* Bundle directory from the Unicode command line as a malloc'd UTF-8 string;
- * NULL when the argument is missing. */
-static char *bundle_dir_from_command_line(void)
+/* Bundle directory as a malloc'd UTF-8 string; NULL when the argument is
+ * missing. Windows reads the Unicode command line instead of argv. */
+static char *bundle_dir_from_command_line(int argc, char **argv)
 {
+#ifdef _WIN32
+    (void)argc;
+    (void)argv;
     int wargc = 0;
     wchar_t **wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
     if (wargv == NULL) return NULL;
@@ -386,13 +394,19 @@ static char *bundle_dir_from_command_line(void)
     }
     LocalFree(wargv);
     return utf8;
+#else
+    if (argc < 2) return NULL;
+    char *copy = malloc(strlen(argv[1]) + 1);
+    if (copy != NULL) strcpy(copy, argv[1]);
+    return copy;
+#endif
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    char *bundle_dir = bundle_dir_from_command_line();
+    char *bundle_dir = bundle_dir_from_command_line(argc, argv);
     if (bundle_dir == NULL) {
-        fputs("usage: test_qules_client.exe <bundle_dir>\n", stderr);
+        fputs("usage: test_qules_client <bundle_dir>\n", stderr);
         return 2;
     }
 

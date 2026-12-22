@@ -6,12 +6,11 @@ within a trust-region framework.
 
 ## Installation
 
-Requires Julia 1.10 or later. From the repository directory:
+Requires Julia 1.10 or later.
 
 ```julia
 using Pkg
-Pkg.activate(".")
-Pkg.instantiate()
+Pkg.add(url="https://github.com/open-dfo/QULES.jl")
 ```
 
 ## Usage
@@ -110,3 +109,36 @@ In MATLAB R2025a or later: Home → Add-Ons → Get Add-Ons, search for
 Runs on Windows, Linux and macOS without a Julia installation. Usage examples,
 options and requirements: [`bindings/matlab`](bindings/matlab).
 
+## C and C++
+
+With CMake 3.21 or later:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(qules
+    URL https://github.com/open-dfo/QULES.jl/releases/download/0.1.8/qules-cpp.zip
+    TLS_VERIFY TRUE)
+FetchContent_MakeAvailable(qules)
+target_link_libraries(my_program PRIVATE qules::cpp)   # or qules::c
+```
+
+Runs on Windows x64, Linux (x86-64 and ARM64) and macOS without a Julia
+installation; older Linux distributions need one extra step for C++. Usage
+examples, options and requirements: [`bindings/c`](bindings/c) and
+[`bindings/cpp`](bindings/cpp).
+
+## Citation
+
+If you use QULES in your work, please cite:
+
+```bibtex
+@misc{demirci2026qules,
+      title={Quadratic Envelope Search for Evaluation-Efficient Derivative-Free Optimization},
+      author={Fatih Demirci and Lorenzo Sabug Jr. and Urban Fasel and Eric C. Kerrigan},
+      year={2026},
+      eprint={2611.38216},
+      archivePrefix={arXiv},
+      primaryClass={math.OC},
+      url={https://arxiv.org/abs/2611.38216},
+}
+```

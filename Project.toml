@@ -1,6 +1,6 @@
 name = "QULES"
 uuid = "87e9c2e1-4f79-4ee4-a49c-2d34f9b9f5d8"
-version = "0.1.7"
+version = "0.1.8"
 authors = ["F. Demirci"]
 
 [deps]
@@ -11,6 +11,8 @@ PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 
 [compat]
+Ipopt = "1.16"
+JuMP = "1.32"
 PrecompileTools = "1"
 julia = "1.10"
 

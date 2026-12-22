@@ -100,7 +100,9 @@ if Sys.iswindows()
                  "libpcre2-16.dll", "libpcre2-16-0.dll", "libpcre2-32.dll", "libpcre2-32-0.dll",
                  "libpcre2-posix-3.dll", "libgmpxx.dll", "libgmpxx-4.dll",
                  "libgmp.dll", "libmpfr.dll")
-        remove_file(joinpath(OUTPUT_DIR, "bin", name))
+        path = joinpath(OUTPUT_DIR, "bin", name)
+        name in ("libgmpxx.dll", "libgmp.dll", "libmpfr.dll") && !ispath(path) && continue
+        remove_file(path)
     end
 else
     for (root, _, files) in walkdir(joinpath(OUTPUT_DIR, "lib")), file in files

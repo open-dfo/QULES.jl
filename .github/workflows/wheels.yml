@@ -21,7 +21,7 @@ jobs:
     name: build ${{ matrix.platform }}
     if: ${{ !inputs.wheels-from-run }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +46,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Linux: build, install and test (including the stress test) in the container.
+      # Linux: build, install and test (including the stress test and the C and
+      # C++ bindings) in the container.
       - name: Build and test in manylinux container
         if: matrix.manylinux
         run: |
@@ -86,6 +87,10 @@ jobs:
         if: ${{ !matrix.manylinux }}
         working-directory: ${{ runner.temp }}
         run: python "$GITHUB_WORKSPACE/bindings/python/tests/test_stress.py"
+
+      - name: Test the C and C++ bindings
+        if: ${{ !matrix.manylinux }}
+        run: bash .github/scripts/c_cpp_test.sh python bindings/python/dist/pyqules-*.whl
 
       - uses: actions/upload-artifact@v4
         with:

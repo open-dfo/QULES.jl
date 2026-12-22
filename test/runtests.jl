@@ -38,6 +38,40 @@ function repair(samples, objective, a, Delta; max_evals, evals=1)
     return QULES.prepare_sample_geometry!(samples, objective, a, Delta, config, evals, 1)
 end
 
+@testset "scale_inner_samples" begin
+    pts = [[0.0, 0.0], [1.0, 2.0], [-1.0, 0.5]]
+    x0 = [0.5, 0.25]
+
+    @testset "large positive offset keeps small differences" begin
+        f = 1e16
+        y = [f, f + 2, f + 4]
+        r = QULES.scale_inner_samples(pts, y, x0, f)
+        @test r.y_scale == max(1.0, maximum(abs, y), abs(f))
+        @test all(isfinite, r.δ)
+        @test r.δ[1] == 0.0
+        @test isapprox(r.δ .* r.y_scale, [0.0, 2.0, 4.0]; rtol=8eps(), atol=0.0)
+        @test r.S == [pt .- x0 for pt in pts]
+    end
+
+    @testset "negative offset" begin
+        f = -1e16
+        y = [f, f - 2, f - 4]
+        r = QULES.scale_inner_samples(pts, y, x0, f)
+        @test r.y_scale == max(1.0, maximum(abs, y), abs(f))
+        @test r.δ[1] == 0.0
+        @test isapprox(r.δ .* r.y_scale, [0.0, -2.0, -4.0]; rtol=8eps(), atol=0.0)
+    end
+
+    @testset "ordinary unit scale" begin
+        f = 0.5
+        y = [0.5, 0.75, -0.25]
+        r = QULES.scale_inner_samples(pts, y, x0, f)
+        @test r.y_scale == 1.0
+        @test r.δ == [0.0, 0.25, -0.75]
+        @test r.S == [pt .- x0 for pt in pts]
+    end
+end
+
 @testset "Weighted sample geometry" begin
     @testset "Independent SVD reference" begin
         for n in (1, 3, 10), Delta in (1e-4, 1e4)
@@ -136,6 +170,51 @@ end
         @test !result.certified
         @test result.stop_reason == "geometry_stall"
         @test calls[] == 0
+    end
+end
+
+@testset "predicted_decrease" begin
+    @test QULES.predicted_decrease([2.0, 4.0], [0.5, 0.25], 0.1, 3.0) ≈ 0.1125 rtol=4eps()
+
+    @testset "huge beta with tiny Delta does not overflow" begin
+        value = QULES.predicted_decrease([1e304], [0.1], 1e-8, 1.0)
+        @test isfinite(value)
+        @test value ≈ 5e293 rtol=1e-14
+    end
+
+    @testset "tiny Delta" begin
+        value = QULES.predicted_decrease([2.0, 4.0], [0.5, 0.25], 1e-300, 1.0)
+        @test value ≈ 0.375e-300 rtol=4eps()
+    end
+
+    @testset "huge y_scale" begin
+        @test QULES.predicted_decrease([1.0], [1.0], 1.0, 1e300) ≈ 0.5e300 rtol=4eps()
+    end
+end
+
+@testset "solve_inner_problem frames" begin
+    objective(x) = (x[1] - 1.0)^2 + 3.0 * (x[2] + 0.5)^2 + 0.5 * x[1] * x[2]
+    x0 = [0.4, -0.2]
+    Delta = 0.5
+    offsets = [[0.0, 0.0], [0.3, 0.0], [-0.3, 0.1], [0.0, 0.4], [0.1, -0.4], [-0.2, -0.3], [0.35, 0.3]]
+    points = [x0 + Delta * d for d in offsets]
+    samples = SampleSet(points, objective.(points))
+    config = QULESConfig(verbose=false)
+
+    @testset "no frame matches explicit identity" begin
+        implicit = QULES.solve_inner_problem(samples, x0, objective(x0), Delta, config)
+        explicit = QULES.solve_inner_problem(samples, x0, objective(x0), Delta, config;
+                                             V_ext=Matrix{Float64}(I, 2, 2))
+        @test implicit.valid && explicit.valid
+        @test isapprox(implicit.xplus, explicit.xplus; atol=1e-6)
+        @test isapprox(implicit.pred_dec, explicit.pred_dec; atol=1e-8, rtol=1e-6)
+    end
+
+    @testset "nonorthogonal frame respects the original metric" begin
+        V = [1.0 0.8; 0.0 0.6]
+        result = QULES.solve_inner_problem(samples, x0, objective(x0), Delta, config; V_ext=V)
+        @test result.valid
+        @test norm(result.xplus - x0) <= Delta * (1 + 1e-6)
     end
 end
 

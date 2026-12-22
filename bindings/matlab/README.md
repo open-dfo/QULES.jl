@@ -51,10 +51,12 @@ r = s.best();
 
 ## Test
 
-On each platform the MATLAB packages workflow installs that platform's bundle
+On each platform the release workflow installs that platform's bundle
 archive with `qules.install_bundle` and runs `test_qules` through
 `qules.load()`. It then installs the assembled `QULES.mltbx` on Linux and
-repeats the test in a fresh MATLAB session. To test a local bundle:
+repeats the test in a fresh MATLAB session. To test a local bundle (from a
+checkout this works only on Windows, because only the Windows thunk is
+committed):
 
 ```
 matlab -batch "addpath('bindings/matlab', 'bindings/matlab/tests'); test_qules('C:\path\to\libqules'); test_stress('C:\path\to\libqules')"

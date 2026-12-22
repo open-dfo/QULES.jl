@@ -50,33 +50,18 @@ function svec_sym(X::AbstractMatrix{Float64})
     return v
 end
 
-"""
-    target_functional_weights(D, T)
-
-Find the minimum-norm weight vector `w` satisfying `D*w = 0` whose quadratic
-moment `D*Diag(w)*D'` represents the symmetric target matrix `T`. The projection
-is computed in an orthonormal nullspace basis with an SVD pseudoinverse; the
-nullspace eliminates the unknown objective gradient.
-"""
-function target_functional_weights(D::AbstractMatrix{Float64},
-                                   T::AbstractMatrix{Float64})
-    _, M = size(D)
+# Only D determines the projection. The targets change after each rotation.
+function orientation_projection(D::AbstractMatrix{Float64})
+    n, M = size(D)
     dscale = maximum(norm(view(D, :, k)) for k in 1:M; init=0.0)
-    target = svec_sym(T)
-    target_norm = norm(target)
-
-    if dscale == 0.0 || target_norm == 0.0
-        return (w=zeros(Float64, M), success=true)
-    end
+    iszero(dscale) && return nothing
 
     Dn = D ./ dscale
     N = nullspace(Dn)
     nullity = size(N, 2)
-    if nullity == 0
-        return (w=zeros(Float64, M), success=true)
-    end
+    nullity == 0 && return nothing
 
-    L = zeros(Float64, length(target), nullity)
+    L = zeros(Float64, div(n * (n + 1), 2), nullity)
     for ell in 1:nullity
         w_ell = view(N, :, ell)
         A_ell = (Dn .* reshape(w_ell, 1, M)) * Dn'
@@ -87,11 +72,20 @@ function target_functional_weights(D::AbstractMatrix{Float64},
     sigma_max = isempty(F.S) ? 0.0 : maximum(F.S)
     svd_tol = max(size(L)...) * eps(Float64) * sigma_max
     keep = findall(sigma -> sigma > svd_tol, F.S)
-    if isempty(keep)
-        return (w=zeros(Float64, M), success=true)
-    end
+    isempty(keep) && return nothing
+    return (; N, dscale, V=F.V[:, keep], U=F.U[:, keep], S=F.S[keep])
+end
 
-    z = F.V[:, keep] * ((F.U[:, keep]' * target) ./ F.S[keep])
+# Minimum-norm weights with D*w = 0 and quadratic moment projected onto T.
+function target_functional_weights(D::AbstractMatrix{Float64},
+                                   T::AbstractMatrix{Float64},
+                                   projection=orientation_projection(D))
+    target = svec_sym(T)
+    if projection === nothing || iszero(norm(target))
+        return (w=zeros(Float64, size(D, 2)), success=true)
+    end
+    (; N, dscale, V, U, S) = projection
+    z = V * ((U' * target) ./ S)
     w_normalized = N * z
 
     # Dn*Diag(w_normalized)*Dn' = T implies
@@ -112,14 +106,15 @@ function pair_curvature_functionals(Q::AbstractMatrix{Float64},
                                     D::AbstractMatrix{Float64},
                                     delta::AbstractVector{Float64},
                                     i::Int,
-                                    j::Int)
+                                    j::Int,
+                                    projection=orientation_projection(D))
     qi = view(Q, :, i)
     qj = view(Q, :, j)
     T_off = qi * qj' + qj * qi'
     T_diag = qi * qi' - qj * qj'
 
-    off = target_functional_weights(D, T_off)
-    diag = target_functional_weights(D, T_diag)
+    off = target_functional_weights(D, T_off, projection)
+    diag = target_functional_weights(D, T_diag, projection)
     success = off.success && diag.success
 
     u = success ? 2.0 * dot(off.w, delta) : 0.0
@@ -139,10 +134,11 @@ function jacobi_pair_update(Q::AbstractMatrix{Float64},
                             D::AbstractMatrix{Float64},
                             delta::AbstractVector{Float64},
                             i::Int,
-                            j::Int)
+                            j::Int,
+                            projection=orientation_projection(D))
     n = size(Q, 1)
 
-    res = pair_curvature_functionals(Q, D, delta, i, j)
+    res = pair_curvature_functionals(Q, D, delta, i, j, projection)
     if !res.success
         return Q
     end
@@ -165,10 +161,12 @@ function jacobi_orientation_sweep(Q::AbstractMatrix{Float64},
                                   delta::AbstractVector{Float64})
     n = size(Q, 1)
     Qwork = copy(Q)
+    n < 2 && return Qwork
+    projection = orientation_projection(D)
 
     for i in 1:(n - 1)
         for j in (i + 1):n
-            Qwork = jacobi_pair_update(Qwork, D, delta, i, j)
+            Qwork = jacobi_pair_update(Qwork, D, delta, i, j, projection)
         end
     end
 

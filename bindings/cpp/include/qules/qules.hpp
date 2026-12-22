@@ -1,16 +1,16 @@
 /// @file qules.hpp
-/// Header-only C++17 binding for the QULES Windows x64 bundle. See README.md.
+/// Header-only C++17 binding for the QULES bundle on Windows, Linux and macOS.
+/// See README.md.
 ///
-/// bin/qules.dll is loaded with LoadLibrary when the Runtime is constructed;
-/// the prototypes in qules::detail::Api mirror the bundle's include/qules.h.
+/// The bundle's library (bin/qules.dll, lib/libqules.so or lib/libqules.dylib)
+/// is loaded when the Runtime is constructed; the prototypes in
+/// qules::detail::Api mirror the bundle's include/qules.h.
 ///
 /// Not thread-safe: Julia runs on the thread that built the Runtime and the
 /// verbose log route is process-wide.
 #pragma once
 
-#ifndef _WIN32
-#error "qules.hpp targets the Windows x64 bundle"
-#endif
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -18,9 +18,14 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <fstream>
+#endif
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -28,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace qules {
@@ -79,7 +85,7 @@ namespace detail {
 
 using LogCallback = void (*)(const char*, void*);
 
-// Entry points resolved from qules.dll; prototypes mirror the bundle's qules.h.
+// Entry points resolved from the library; prototypes mirror the bundle's qules.h.
 struct Api {
     void (*init_julia)(int, char**) = nullptr;
     void (*shutdown_julia)(int) = nullptr;
@@ -96,20 +102,34 @@ struct Api {
 };
 
 inline Api g_api;
-inline bool g_started = false;  // set once by Runtime; Julia is never re-initialized
+inline bool g_started = false;    // set once by Runtime; Julia is never re-initialized
+inline bool g_shut_down = false;  // set by ~Runtime; no Julia call is allowed afterwards
 
 inline const Api& api() {
     if (!g_started) {
         throw std::logic_error("qules: construct a qules::Runtime before using the optimizer");
     }
+    if (g_shut_down) {
+        throw std::logic_error("qules: the Runtime was destroyed, so Julia is shut down");
+    }
     return g_api;
 }
 
+#ifdef _WIN32
+using LibraryHandle = HMODULE;
+#else
+using LibraryHandle = void*;
+#endif
+
 template <class F>
-void load_symbol(HMODULE dll, F& slot, const char* name) {
-    slot = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(dll, name)));
+void load_symbol(LibraryHandle library, F& slot, const char* name) {
+#ifdef _WIN32
+    slot = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(library, name)));
+#else
+    slot = reinterpret_cast<F>(dlsym(library, name));
+#endif
     if (slot == nullptr) {
-        throw std::runtime_error(std::string("qules: qules.dll does not export ") + name);
+        throw std::runtime_error(std::string("qules: the QULES library does not export ") + name);
     }
 }
 
@@ -121,6 +141,7 @@ inline void check(int status, const char* call) {
 
 inline double nan() { return std::numeric_limits<double>::quiet_NaN(); }
 
+#ifdef _WIN32
 // Converts a narrow string to wide. Valid UTF-8 is decoded as UTF-8; anything
 // else is decoded in the system ANSI code page, which is what narrow argv and
 // getenv deliver on Windows unless the executable opts into UTF-8.
@@ -147,6 +168,121 @@ inline std::wstring narrow_to_wide(std::string_view text) {
     return wide;
 }
 
+// Loads bundle_dir/bin/qules.dll.
+inline LibraryHandle open_library(const std::filesystem::path& bundle_dir) {
+    std::filesystem::path bin = bundle_dir / "bin";
+    std::filesystem::path dll = bin / "qules.dll";
+    if (!std::filesystem::is_regular_file(dll)) {
+        throw std::runtime_error("qules: not a QULES bundle (missing bin/qules.dll): " +
+                                 bundle_dir.string());
+    }
+    // Julia loads the remaining runtime DLLs by name, so bin must be on the
+    // default search path, not just the directory of qules.dll.
+    if (!SetDllDirectoryW(bin.c_str())) {
+        throw std::runtime_error("qules: SetDllDirectoryW failed, error " +
+                                 std::to_string(GetLastError()));
+    }
+    HMODULE handle = LoadLibraryW(dll.c_str());
+    if (handle == nullptr) {
+        throw std::runtime_error("qules: LoadLibraryW failed for " + dll.string() +
+                                 ", error " + std::to_string(GetLastError()));
+    }
+    return handle;
+}
+#else
+// Loads bundle_dir/lib/libqules.so or libqules.dylib; its dependents are found
+// through the library's rpath.
+inline LibraryHandle open_library(const std::filesystem::path& bundle_dir) {
+#ifdef __APPLE__
+    std::filesystem::path library = bundle_dir / "lib" / "libqules.dylib";
+#else
+    std::filesystem::path library = bundle_dir / "lib" / "libqules.so";
+#endif
+    // Bundles unpacked from a release archive or a wheel list their library
+    // symlinks in symlinks.txt ("link<TAB>target" per line) instead of holding
+    // them; create the missing ones.
+    std::ifstream manifest(bundle_dir / "symlinks.txt");
+    for (std::string line; std::getline(manifest, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        const std::filesystem::path link = bundle_dir / line.substr(0, tab);
+        std::error_code error;
+        if (std::filesystem::exists(std::filesystem::symlink_status(link, error))) continue;
+        std::filesystem::create_symlink(line.substr(tab + 1), link, error);
+        // Another process may have created it in the meantime.
+        if (error && error != std::errc::file_exists) {
+            throw std::runtime_error("qules: cannot create " + link.string() + ": " +
+                                     error.message());
+        }
+    }
+    if (!std::filesystem::is_regular_file(library)) {
+        throw std::runtime_error("qules: not a QULES bundle (missing lib/" +
+                                 library.filename().string() + "): " + bundle_dir.string());
+    }
+    void* handle = dlopen(library.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (handle == nullptr) {
+        const char* reason = dlerror();
+        throw std::runtime_error("qules: cannot load " + library.string() + ": " +
+                                 (reason != nullptr ? reason : "unknown error"));
+    }
+    return handle;
+}
+#endif
+
+inline void close_library(LibraryHandle library) noexcept {
+#ifdef _WIN32
+    FreeLibrary(library);
+#else
+    dlclose(library);
+#endif
+}
+
+// Resolves every export the binding uses; throws if one is missing.
+inline Api load_api(LibraryHandle library) {
+    Api api;
+    load_symbol(library, api.init_julia, "init_julia");
+    load_symbol(library, api.shutdown_julia, "shutdown_julia");
+    load_symbol(library, api.set_log_mode, "qules_set_log_mode");
+    load_symbol(library, api.optimize_c, "qules_optimize_c");
+    load_symbol(library, api.session_create, "qules_session_create");
+    load_symbol(library, api.session_ask, "qules_session_ask");
+    load_symbol(library, api.session_tell, "qules_session_tell");
+    load_symbol(library, api.session_is_finished, "qules_session_is_finished");
+    load_symbol(library, api.session_get_best, "qules_session_get_best");
+    load_symbol(library, api.session_free, "qules_session_free");
+    return api;
+}
+
+// A null C string, typically from getenv of an unset variable.
+inline std::string_view require_path(const char* text) {
+    if (text == nullptr) {
+        throw std::invalid_argument(
+            "qules: the bundle directory is a null pointer (unset environment variable?)");
+    }
+    return text;
+}
+
+// Julia otherwise starts half the cores' worth of idle OpenBLAS threads (64 on
+// a 128-core node). A count set by the user is respected.
+inline bool blas_threads_unset() {
+    return std::getenv("OPENBLAS_NUM_THREADS") == nullptr &&
+           std::getenv("GOTO_NUM_THREADS") == nullptr && std::getenv("OMP_NUM_THREADS") == nullptr;
+}
+
+// Sets OPENBLAS_NUM_THREADS in the process environment; nullptr removes it.
+inline void set_openblas_threads(const char* count) {
+#ifdef _WIN32
+    _putenv_s("OPENBLAS_NUM_THREADS", count != nullptr ? count : "");
+#else
+    if (count != nullptr) {
+        setenv("OPENBLAS_NUM_THREADS", count, 1);
+    } else {
+        unsetenv("OPENBLAS_NUM_THREADS");
+    }
+#endif
+}
+
 // Routes verbose output to Options::log for the lifetime of the object.
 // The C side delivers chunks ending in '\n' (possibly several lines at once)
 // and a final flush may deliver a fragment without one; lines are split here.
@@ -158,15 +294,19 @@ public:
         check(api().set_log_mode(1, &LogRoute::receive, this), "qules_set_log_mode");
         active_ = true;
     }
-    ~LogRoute() {
-        if (active_) g_api.set_log_mode(0, nullptr, nullptr);
-    }
+    ~LogRoute() { release(); }
     LogRoute(const LogRoute&) = delete;
     LogRoute& operator=(const LogRoute&) = delete;
 
+    // Sends further output to standard output again. Idempotent.
+    void release() noexcept {
+        if (!active_) return;
+        active_ = false;
+        if (!g_shut_down) g_api.set_log_mode(0, nullptr, nullptr);
+    }
+
     // Delivers any trailing fragment and re-raises an exception thrown by the sink.
     void finish() {
-        if (!active_) return;
         if (!error_ && !pending_.empty()) {
             try {
                 (*sink_)(pending_);
@@ -227,7 +367,7 @@ struct Call {
 
 }  // namespace detail
 
-/// Loads `bundle_dir/bin/qules.dll` and initializes the embedded Julia runtime.
+/// Loads the bundle's library and initializes the embedded Julia runtime.
 ///
 /// Lifetime rules:
 /// - Construct exactly one Runtime per process, before any optimize() or
@@ -235,71 +375,70 @@ struct Call {
 ///   A second construction throws `std::logic_error`, even after the first
 ///   Runtime was destroyed: Julia cannot be re-initialized in one process.
 /// - The destructor shuts Julia down; destroy it from the thread that built it,
-///   typically by letting it go out of scope at the end of `main`.
+///   typically by letting it go out of scope at the end of `main`. Later calls,
+///   including those on a Session that is still open, throw `std::logic_error`.
 /// - Construction throws `std::runtime_error` when the directory is not a
-///   bundle, the DLL cannot be loaded, or an export is missing.
+///   bundle, a library symlink cannot be created, the library cannot be loaded,
+///   or an export is missing, and `std::invalid_argument` for a null string.
 class Runtime {
 public:
-    /// @param bundle_dir Directory containing `bin/qules.dll` (any encoding
-    ///        std::filesystem::path accepts; use the wide form for non-ASCII paths
-    ///        when the caller has wide command-line arguments).
+    /// @param bundle_dir Bundle directory: the one containing `bin/qules.dll`
+    ///        on Windows, `lib/libqules.so` on Linux or `lib/libqules.dylib` on
+    ///        macOS (any encoding std::filesystem::path accepts; on Windows use
+    ///        the wide form for non-ASCII paths when the caller has wide
+    ///        command-line arguments). On Linux and macOS the directory must be
+    ///        writable the first time, to create the library symlinks.
+    ///
+    /// OpenBLAS is started with one thread unless OPENBLAS_NUM_THREADS,
+    /// GOTO_NUM_THREADS or OMP_NUM_THREADS is set at construction.
     explicit Runtime(const std::filesystem::path& bundle_dir) {
         if (detail::g_started) {
             throw std::logic_error("qules: Julia was already initialized in this process");
         }
-        std::filesystem::path bin = bundle_dir / "bin";
-        std::filesystem::path dll = bin / "qules.dll";
-        if (!std::filesystem::is_regular_file(dll)) {
-            throw std::runtime_error("qules: not a QULES bundle (missing bin/qules.dll): " +
-                                     bundle_dir.string());
-        }
-        // Julia loads the remaining runtime DLLs by name, so bin must be on the
-        // default search path, not just the directory of qules.dll.
-        if (!SetDllDirectoryW(bin.c_str())) {
-            throw std::runtime_error("qules: SetDllDirectoryW failed, error " +
-                                     std::to_string(GetLastError()));
-        }
-        HMODULE handle = LoadLibraryW(dll.c_str());
-        if (handle == nullptr) {
-            throw std::runtime_error("qules: LoadLibraryW failed for " + dll.string() +
-                                     ", error " + std::to_string(GetLastError()));
-        }
+        detail::LibraryHandle handle = detail::open_library(bundle_dir);
         detail::Api api;
-        detail::load_symbol(handle, api.init_julia, "init_julia");
-        detail::load_symbol(handle, api.shutdown_julia, "shutdown_julia");
-        detail::load_symbol(handle, api.set_log_mode, "qules_set_log_mode");
-        detail::load_symbol(handle, api.optimize_c, "qules_optimize_c");
-        detail::load_symbol(handle, api.session_create, "qules_session_create");
-        detail::load_symbol(handle, api.session_ask, "qules_session_ask");
-        detail::load_symbol(handle, api.session_tell, "qules_session_tell");
-        detail::load_symbol(handle, api.session_is_finished, "qules_session_is_finished");
-        detail::load_symbol(handle, api.session_get_best, "qules_session_get_best");
-        detail::load_symbol(handle, api.session_free, "qules_session_free");
+        try {
+            api = detail::load_api(handle);
+        } catch (...) {
+            detail::close_library(handle);
+            throw;
+        }
 
         // Julia keeps a pointer to argv, so it must outlive this call.
         static char program_name[] = "qules";
         static char* argv[] = {program_name, nullptr};
+        const bool one_blas_thread = detail::blas_threads_unset();
+        if (one_blas_thread) detail::set_openblas_threads("1");
         api.init_julia(1, argv);
+        if (one_blas_thread) detail::set_openblas_threads(nullptr);
 
         detail::g_api = api;
         detail::g_started = true;
     }
 
     /// Same as the path constructor, from a narrow string such as an `argv`
-    /// entry, `getenv` result or string literal. Valid UTF-8 is decoded as
-    /// UTF-8; anything else is decoded in the system ANSI code page (what
+    /// entry, `getenv` result or string literal. On Windows, valid UTF-8 is
+    /// decoded as UTF-8 and anything else in the system ANSI code page (what
     /// narrow `argv`/`getenv` deliver unless the executable opts into UTF-8).
+#ifdef _WIN32
     explicit Runtime(std::string_view bundle_dir_utf8)
         : Runtime(std::filesystem::path(detail::narrow_to_wide(bundle_dir_utf8))) {}
+#else
+    explicit Runtime(std::string_view bundle_dir_utf8)
+        : Runtime(std::filesystem::path(std::string(bundle_dir_utf8))) {}
+#endif
 
     /// Overloads so string literals and `std::string` pick the narrow-string
     /// constructor instead of `std::filesystem::path`'s implicit conversion.
     explicit Runtime(const char* bundle_dir_utf8)
-        : Runtime(std::string_view(bundle_dir_utf8)) {}
+        : Runtime(detail::require_path(bundle_dir_utf8)) {}
     explicit Runtime(const std::string& bundle_dir_utf8)
         : Runtime(std::string_view(bundle_dir_utf8)) {}
 
-    ~Runtime() { detail::g_api.shutdown_julia(0); }
+    ~Runtime() {
+        detail::g_shut_down = true;
+        detail::g_api.shutdown_julia(0);
+    }
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
 };
@@ -366,7 +505,7 @@ public:
     }
     /// Frees the session if close() was not called.
     ~Session() {
-        if (id_ > 0) detail::g_api.session_free(id_);
+        if (id_ > 0 && !detail::g_shut_down) detail::g_api.session_free(id_);
     }
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
@@ -408,19 +547,22 @@ public:
         return result;
     }
 
-    /// Frees the session and delivers pending log output; later calls throw
-    /// `std::logic_error`. Idempotent.
+    /// Frees the session, delivers pending log output and hands the log back to
+    /// standard output; later calls throw `std::logic_error`. Idempotent.
     void close() {
         if (id_ <= 0) return;
-        int status = detail::g_api.session_free(id_);
+        int status = detail::api().session_free(id_);
         id_ = 0;
+        route_.release();
         detail::check(status, "qules_session_free");
         route_.finish();
     }
 
 private:
+    // The id of a session that can still be used.
     std::int64_t open() const {
         if (id_ <= 0) throw std::logic_error("qules: session is closed");
+        detail::api();  // throws once the Runtime is gone
         return id_;
     }
 

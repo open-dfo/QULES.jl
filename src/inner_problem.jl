@@ -3,7 +3,9 @@
 
 Minimize the diagonal-envelope gap over the step and curvatures.
 The envelope axes are the coordinate axes, or the columns of the frame `V_ext`.
-The variables are not rescaled; the trust region is `‖p‖ ≤ Delta`.
+Internally the samples and step are normalized by `Delta`, so the trust region
+`‖p‖ ≤ Delta` becomes `p̂ᵀ M p̂ ≤ 1` (`M = VᵀV`, the identity without a frame);
+the returned `xplus` and `pred_dec` are in the original scale.
 
 Return `valid` and the solver `status`; valid solutions also include the trial
 point `xplus` and predicted decrease `pred_dec`.
@@ -24,18 +26,22 @@ function solve_inner_problem(samples::SampleSet, x_current, f_curr, Delta,
 
     scaling = scale_inner_samples(valid_points, valid_y, x_current, f_curr)
 
-    V = V_ext === nothing ? Matrix{Float64}(I, n, n) : Matrix{Float64}(V_ext)
+    V = V_ext === nothing ? nothing : Matrix{Float64}(V_ext)
 
-    S_rot = [V' * si for si in scaling.S]
-
-    # Normalize the trust-region radius to one.
-    S_hat_rot = [si ./ Delta for si in S_rot]
+    # Normalize the trust-region radius to one; M expresses ‖p‖ ≤ Delta in frame coordinates.
+    if V === nothing
+        S_hat_rot = [si ./ Delta for si in scaling.S]
+        M = Diagonal(ones(n))
+    else
+        S_hat_rot = [V' * si for si in scaling.S]
+        for si in S_hat_rot
+            si ./= Delta
+        end
+        M = V' * V
+    end
     δ_hat = scaling.δ ./ Delta
 
-    # Trust region ‖p‖ ≤ Delta in frame coordinates.
-    M = V' * V
-
-    p0_rot, alpha0_rot, beta0_rot = build_start_p_alpha_beta(S_hat_rot, δ_hat, M, 1.0)
+    p0_rot, alpha0_rot, beta0_rot = build_start_p_alpha_beta(S_hat_rot, δ_hat, n, config.inner_tol)
 
     envelope = build_envelope_model(S_hat_rot, δ_hat, M, config)
     model = envelope.model
@@ -51,6 +57,18 @@ function solve_inner_problem(samples::SampleSet, x_current, f_curr, Delta,
 end
 
 """
+    predicted_decrease(beta_hat, p_hat, Delta, y_scale)
+
+Predicted decrease `y_scale * Delta * ½ Σⱼ β̂ⱼ p̂ⱼ²` from normalized curvatures
+and step. The sum is formed first and `Delta` is applied after it, so no
+intermediate `β̂/Delta` is formed.
+"""
+function predicted_decrease(beta_hat, p_hat, Delta, y_scale)
+    s = sum((beta_hat[j] * p_hat[j]) * p_hat[j] for j in eachindex(beta_hat, p_hat))
+    return ((0.5 * s) * Delta) * y_scale
+end
+
+"""
     build_envelope_model(S_hat_rot, δ_hat, M, config)
 
 Build the envelope constraints and gap objective in normalized frame coordinates.
@@ -62,7 +80,7 @@ function build_envelope_model(S_hat_rot, δ_hat, M, config::QULESConfig)
     model = create_solver_model(config)
 
     @variable(model, p_hat[1:n])
-    @variable(model, alpha_hat[1:n] >= config.inner_tol)
+    @variable(model, alpha_hat[1:n] >= 0.0)
     @variable(model, beta_hat[1:n] >= config.inner_tol)
 
     @constraint(model, [j = 1:n], alpha_hat[j] <= beta_hat[j])
@@ -109,13 +127,13 @@ function recover_inner_result(model, p_hat, beta_hat, x_current, Delta, V, y_sca
         return (valid=false, status=st)
     end
 
-    beta = value.(beta_hat) ./ Delta
-    p_rot = Delta .* value.(p_hat)
-    pred_dec = 0.5 * sum(beta[j] * p_rot[j]^2 for j in eachindex(beta))
+    p_values = value.(p_hat)
+    xplus = V === nothing ? x_current .- Delta .* p_values :
+            x_current .- V * (Delta .* p_values)
     return (
         valid=true,
         status=st,
-        xplus=x_current .- V * p_rot,
-        pred_dec=pred_dec * y_scale
+        xplus=xplus,
+        pred_dec=predicted_decrease(value.(beta_hat), p_values, Delta, y_scale)
     )
 end
